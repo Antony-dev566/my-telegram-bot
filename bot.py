@@ -110,7 +110,7 @@ def fmt(x): return f"{x:,.6f}".rstrip("0").rstrip(".")
 def render(s):
     name = PO_NAME.get(s["symbol"], s["symbol"])
     return (f"📊 *{s['side']}* — {name} [{s['timeframe']}]\n"
-            f"⏰ {s['time'].strftime('%d.%m %H:%M')} МСК\n\n"
+            f"⏰ Свеча закрылась: {(s['time'] + timedelta(minutes=int(s['timeframe'].replace('m','')))).strftime('%d.%m %H:%M')} МСК → вход сейчас\n\n"
             f"💰 Вход: {fmt(s['entry'])}\n🛑 Stop: {fmt(s['stop'])}\n✅ Цель: {fmt(s['target'])}\n\n"
             f"📈 RSI: {s['rsi']:.1f} | Score: {s['score']}/6 | Уверенность: {s['confidence']}%\n\n"
             f"⚠️ _Не фин. рекомендация._")
