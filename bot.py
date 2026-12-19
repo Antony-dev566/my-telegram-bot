@@ -202,6 +202,7 @@ def render(s: Dict) -> str:
 
 # ─── Сканирование (async-safe) ─────────────────────────────────────────────
 async def scan_all(timeframe: str = "5m") -> List[Dict]:
+    global signal_history
     results = []
     for symbol in SYMBOLS:
         try:
@@ -214,8 +215,6 @@ async def scan_all(timeframe: str = "5m") -> List[Dict]:
         except Exception as e:
             log.error("Ошибка по %s %s: %s", symbol, timeframe, e)
     results.sort(key=lambda x: x["confidence"], reverse=True)
-    # Ограничиваем историю, чтобы RAM не рос
-    global signal_history
     if len(signal_history) > 500:
         signal_history = signal_history[-500:]
     return results
