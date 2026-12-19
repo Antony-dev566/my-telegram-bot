@@ -1,8 +1,10 @@
 """
 Telegram crypto signal bot (Pocket Option).
-Signals are educational alerts, not financial advice.
+Автоскан раз в минуту, авто-рассылка новых сигналов,
+сохранение подписчиков на диск.
 """
 import os
+import json
 import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
@@ -34,12 +36,42 @@ MSK = timezone(timedelta(hours=3))
 SYMBOLS = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT",
            "XRP/USDT", "ADA/USDT", "DOGE/USDT", "LTC/USDT"]
 TIMEFRAMES = ["1m", "5m", "15m", "1h"]
-SCAN_EVERY_SECONDS = 300      # как часто авто-рассылка (5 мин)
-CONFIDENCE_THRESHOLD = 50     # снижен с 60 -> сигналы будут появляться
+SCAN_INTERVAL = 60          # сканируем каждую минуту
+CONFIDENCE_THRESHOLD = 50
 
 exchange = ccxt.bybit({"enableRateLimit": True, "timeout": 15000})
+
+# ─── Хранение подписчиков на диске ─────────────────────────────────────────
+DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
+DB_FILE = os.path.join(DATA_DIR, "subscribers.json")
 subscribers: Dict[int, dict] = {}
-signal_history: List[Dict] = []
+last_signal_time: Dict[str, str] = {}   # "BTC/USDT|5m" -> ISO время свечи
+
+
+def load_db():
+    global subscribers, last_signal_time
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        subscribers = {int(k): v for k, v in data.get("subscribers", {}).items()}
+        last_signal_time = data.get("last_signal_time", {})
+        log.info("Загружено подписчиков: %s", len(subscribers))
+    except FileNotFoundError:
+        log.info("Файл подписчиков не найден, начинаем с пустого")
+    except Exception as e:
+        log.error("Ошибка загрузки БД: %s", e)
+
+
+def save_db():
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(DB_FILE, "w", encoding="utf-8") as f:
+            json.dump({
+                "subscribers": {str(k): v for k, v in subscribers.items()},
+                "last_signal_time": last_signal_time,
+            }, f, ensure_ascii=False)
+    except Exception as e:
+        log.error("Ошибка сохранения БД: %s", e)
 
 
 def fetch_candles(symbol: str, timeframe: str, limit: int = 250) -> pd.DataFrame:
@@ -87,11 +119,10 @@ def generate_signal(df: pd.DataFrame, symbol: str, timeframe: str) -> Dict:
     if "CALL" in side: entry, stop, target = price, price - 1.5*atr, price + 2.0*atr
     elif "PUT" in side: entry, stop, target = price, price + 1.5*atr, price - 2.0*atr
     else: entry = stop = target = price
-    candle_time = datetime.fromtimestamp(df["time"].iloc[-2], tz=timezone.utc).astimezone(MSK)
+    candle_dt = datetime.fromtimestamp(df["time"].iloc[-2], tz=timezone.utc).astimezone(MSK)
     return {"symbol": symbol, "timeframe": timeframe, "side": side, "price": price,
             "entry": entry, "stop": stop, "target": target, "rsi": rsi,
-            "macd_hist": float(last["macd_hist"]), "score": score,
-            "confidence": confidence, "time": candle_time}
+            "score": score, "confidence": confidence, "time": candle_dt}
 
 
 def fmt(x: float) -> str:
@@ -102,12 +133,11 @@ def render(s: Dict) -> str:
     return (f"📊 *{s['side']}* — {s['symbol']} [{s['timeframe']}]\n"
             f"⏰ {s['time'].strftime('%d.%m %H:%M')} МСК\n\n"
             f"💰 Вход: {fmt(s['entry'])}\n🛑 Stop: {fmt(s['stop'])}\n✅ Цель: {fmt(s['target'])}\n\n"
-            f"📈 RSI(14): {s['rsi']:.1f} | Score: {s['score']}/6 | Уверенность: {s['confidence']}%\n\n"
-            f"⚠️ _Образовательный сигнал, не фин. рекомендация._")
+            f"📈 RSI: {s['rsi']:.1f} | Score: {s['score']}/6 | Уверенность: {s['confidence']}%\n\n"
+            f"⚠️ _Не фин. рекомендация._")
 
 
 async def scan_all(timeframe: str = "5m") -> List[Dict]:
-    global signal_history
     results = []
     for symbol in SYMBOLS:
         try:
@@ -116,17 +146,14 @@ async def scan_all(timeframe: str = "5m") -> List[Dict]:
             sig = generate_signal(df, symbol, timeframe)
             if sig["confidence"] >= CONFIDENCE_THRESHOLD and "HOLD" not in sig["side"]:
                 results.append(sig)
-                signal_history.append(sig)
         except Exception as e:
-            log.error("Ошибка по %s %s: %s", symbol, timeframe, e)
+            log.error("Ошибка %s %s: %s", symbol, timeframe, e)
     results.sort(key=lambda x: x["confidence"], reverse=True)
-    if len(signal_history) > 500:
-        signal_history = signal_history[-500:]
     return results
 
 
 def main_keyboard(user: dict):
-    auto_label = "⏸ Пауза авто" if user.get("auto") else "▶️ Включить авто"
+    auto_label = "⏸ Пауза авто" if user.get("auto", True) else "▶️ Включить авто"
     return [[InlineKeyboardButton("📡 Получить сигнал", callback_data="signal_now")],
             [InlineKeyboardButton(auto_label, callback_data="toggle_auto")],
             [InlineKeyboardButton(f"🔄 ТФ: {user.get('tf','5m')}", callback_data="tf_menu")]]
@@ -134,15 +161,15 @@ def main_keyboard(user: dict):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    # НЕ затираем выбранный ТФ/авто при повторном /start
     if chat_id not in subscribers:
         subscribers[chat_id] = {"tf": "5m", "auto": True}
+        save_db()
     user = subscribers[chat_id]
     await update.message.reply_text(
-        f"👋 *Бот сигналов для Pocket Option*\n\n"
-        f"Текущий ТФ анализа: *{user['tf']}*\n"
-        f"Авто-рассылка каждые 5 мин: *{'ВКЛ ✅' if user['auto'] else 'ВЫКЛ ⏸'}*\n\n"
-        f"⚠️ Сигналы образовательные. Не фин. рекомендация.",
+        f"👋 *Бот сигналов*\n\n"
+        f"ТФ: *{user['tf']}* | Авто-рассылка: *{'ВКЛ ✅' if user['auto'] else 'ВЫКЛ ⏸'}*\n"
+        f"Сканирую рынок каждую минуту, присылаю только НОВЫЕ сигналы.\n\n"
+        f"⚠️ Не фин. рекомендация.",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(main_keyboard(user)),
     )
@@ -151,15 +178,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     tf = subscribers.setdefault(chat_id, {"tf": "5m", "auto": True})["tf"]
-    msg = await update.message.reply_text("⏳ Сканирую рынок...")
+    msg = await update.message.reply_text("⏳ Сканирую...")
     results = await scan_all(tf)
     if not results:
         await msg.edit_text(f"😴 Сильных сигналов на *{tf}* сейчас нет.", parse_mode="Markdown")
         return
-    text = f"🔔 *Топ-{min(5,len(results))} сигналов* [{tf}]\n\n"
+    text = f"🔔 *Топ-{min(5,len(results))}* [{tf}]\n\n"
     for s in results[:5]:
         text += render(s) + "\n\n" + "─" * 25 + "\n\n"
     await msg.edit_text(text, parse_mode="Markdown")
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user = subscribers.get(chat_id)
+    await update.message.reply_text(
+        f"Ты зарегистрирован: {'ДА ✅' if user else 'НЕТ ❌'}\n"
+        f"Данных: {json.dumps(user, ensure_ascii=False) if user else '—'}\n"
+        f"Всего подписчиков в базе: {len(subscribers)}"
+    )
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -169,32 +206,32 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = subscribers.setdefault(chat_id, {"tf": "5m", "auto": True})
 
     if query.data == "signal_now":
-        await query.edit_message_text("⏳ Сканирую рынок...")
+        await query.edit_message_text("⏳ Сканирую...")
         results = await scan_all(user["tf"])
         if not results:
             await query.edit_message_text(f"😴 Сильных сигналов на {user['tf']} сейчас нет.",
                                           reply_markup=InlineKeyboardMarkup(main_keyboard(user)))
             return
-        text = ""
-        for s in results[:5]:
-            text += render(s) + "\n\n" + "─" * 25 + "\n\n"
+        text = "".join(render(s) + "\n\n" + "─" * 25 + "\n\n" for s in results[:5])
         await query.edit_message_text(text, parse_mode="Markdown",
                                       reply_markup=InlineKeyboardMarkup(main_keyboard(user)))
 
     elif query.data == "toggle_auto":
-        user["auto"] = not user["auto"]
+        user["auto"] = not user.get("auto", True)
+        save_db()
         await query.edit_message_text(
-            f"Авто-рассылка: {'ВКЛ ✅ (каждые 5 мин)' if user['auto'] else 'ВЫКЛ ⏸'}",
+            f"Авто-рассылка: {'ВКЛ ✅' if user['auto'] else 'ВЫКЛ ⏸'}",
             reply_markup=InlineKeyboardMarkup(main_keyboard(user)))
 
     elif query.data == "tf_menu":
         kb = [[InlineKeyboardButton(tf, callback_data=f"tf_{tf}")] for tf in TIMEFRAMES]
         kb.append([InlineKeyboardButton("◀️ Назад", callback_data="back")])
-        await query.edit_message_text("Выбери таймфрейм анализа:", reply_markup=InlineKeyboardMarkup(kb))
+        await query.edit_message_text("Выбери ТФ:", reply_markup=InlineKeyboardMarkup(kb))
 
     elif query.data.startswith("tf_"):
         user["tf"] = query.data[3:]
-        await query.edit_message_text(f"✅ Таймфрейм: *{user['tf']}*", parse_mode="Markdown",
+        save_db()
+        await query.edit_message_text(f"✅ ТФ: *{user['tf']}*", parse_mode="Markdown",
                                       reply_markup=InlineKeyboardMarkup(main_keyboard(user)))
 
     elif query.data == "back":
@@ -203,32 +240,54 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def auto_send(context: ContextTypes.DEFAULT_TYPE):
+    log.info("=== Автоскан запущен, подписчиков: %s ===", len(subscribers))
+    if not subscribers:
+        log.warning("Нет подписчиков — некому слать. Нажми /start!")
+        return
     for chat_id, user in list(subscribers.items()):
-        if not user.get("auto"):
+        if not user.get("auto", True):
             continue
-        results = await scan_all(user.get("tf", "5m"))
+        tf = user.get("tf", "5m")
+        results = await scan_all(tf)
         if not results:
+            log.info("Подписчик %s: сигналов нет", chat_id)
             continue
-        text = f"🔔 *Авто-сигналы* [{user.get('tf','5m')}]\n\n"
-        for s in results[:3]:
+        # Фильтруем только НОВЫЕ сигналы (по времени свечи)
+        new_sigs = []
+        for s in results:
+            key = f"{s['symbol']}|{s['timeframe']}"
+            candle_iso = s["time"].isoformat()
+            if last_signal_time.get(key) != candle_iso:
+                new_sigs.append(s)
+                last_signal_time[key] = candle_iso
+        if not new_sigs:
+            log.info("Подписчик %s: сигналы есть, но уже дубликаты", chat_id)
+            continue
+        text = f"🔔 *НОВЫЙ СИГНАЛ* [{tf}]\n\n"
+        for s in new_sigs[:3]:
             text += render(s) + "\n\n" + "─" * 25 + "\n\n"
         try:
             await context.bot.send_message(chat_id, text, parse_mode="Markdown")
+            save_db()
+            log.info("Отправлено %s новых сигналов в %s", len(new_sigs), chat_id)
         except Exception as e:
             log.error("Ошибка отправки в %s: %s", chat_id, e)
 
 
 def main():
+    load_db()
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(CallbackQueryHandler(callback_handler))  # ПЕРВЫМ
+    app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("signal", cmd_signal))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
-                                   lambda u, c: u.message.reply_text("Используй кнопки 👇 или /signal")))
-    app.job_queue.run_repeating(auto_send, interval=SCAN_EVERY_SECONDS, first=30)
-    log.info("Бот запущен. Токен длина=%s", len(TOKEN))
+                                   lambda u, c: u.message.reply_text("Используй кнопки 👇")))
+    app.job_queue.run_repeating(auto_send, interval=SCAN_INTERVAL, first=10)
+    log.info("Бот запущен. Интервал автоскана: %s сек", SCAN_INTERVAL)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
     main()
+
