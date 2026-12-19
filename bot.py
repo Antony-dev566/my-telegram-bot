@@ -42,22 +42,41 @@ if not TOKEN:
 # Таймзона МСК (UTC+3)
 MSK = timezone(timedelta(hours=3))
 
-SYMBOLS = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT", "LTC/USDT"]
+# Форекс-пары для Pocket Option (тикер Yahoo Finance)
+SYMBOLS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X", "USDCHF=X", "EURGBP=X"]
 TIMEFRAMES = ["1m", "5m", "15m", "1h"]
 SCAN_EVERY_SECONDS = 300  # 5 минут
 CONFIDENCE_THRESHOLD = 60
 
 # Биржа: Bybit (Binance заблокирован из РФ)
-exchange = ccxt.bybit({"enableRateLimit": True, "timeout": 15000})
 
 subscribers: Dict[int, dict] = {}
 signal_history: List[Dict] = []
 
 # ─── Индикаторы ────────────────────────────────────────────────────────────
+import yfinance as yf
+
 def fetch_candles(symbol: str, timeframe: str, limit: int = 250) -> pd.DataFrame:
-    rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
-    df["time"] = pd.to_datetime(df["time"], unit="ms")
+    # Маппинг таймфреймов Yahoo Finance
+    tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
+    yf_tf = tf_map.get(timeframe, "1h")
+    
+    # Yahoo Finance использует тикеры типа EURUSD=X
+    ticker = symbol  # уже в формате "EURUSD=X"
+    
+    data = yf.download(ticker, period="5d", interval=yf_tf, progress=False)
+    if data.empty:
+        raise ValueError(f"Нет данных для {symbol}")
+    
+    df = pd.DataFrame({
+        "time": data.index,
+        "open": data["Open"].values,
+        "high": data["High"].values,
+        "low": data["Low"].values,
+        "close": data["Close"].values,
+        "volume": data["Volume"].values,
+    })
+    df["time"] = pd.to_datetime(df["time"])
     return df
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
