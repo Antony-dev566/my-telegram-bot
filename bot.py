@@ -222,7 +222,9 @@ async def scan_all(timeframe: str = "5m") -> List[Dict]:
 # ─── Telegram-обработчики ──────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    subscribers[chat_id] = {"tf": "5m", "auto": True}
+    if chat_id not in subscribers:
+        subscribers[chat_id] = {"tf": "5m", "auto": True}
+    user = subscribers[chat_id]
     keyboard = [
         [InlineKeyboardButton("📡 Получить сигнал", callback_data="signal_now")],
         [InlineKeyboardButton("⏸ Пауза авто", callback_data="toggle_auto")],
@@ -278,9 +280,18 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard.append([InlineKeyboardButton("◀️ Назад", callback_data="back")])
         await query.edit_message_text("Выбери таймфрейм:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-    elif query.data.startswith("tf_"):
+        elif query.data.startswith("tf_"):
         user["tf"] = query.data[3:]
-        await query.edit_message_text(f"✅ Таймфрейм: *{user['tf']}*", parse_mode="Markdown")
+        keyboard = [
+            [InlineKeyboardButton("📡 Получить сигнал", callback_data="signal_now")],
+            [InlineKeyboardButton("⏸ Пауза авто", callback_data="toggle_auto")],
+            [InlineKeyboardButton("🔄 Сменить ТФ", callback_data="tf_menu")],
+        ]
+        await query.edit_message_text(
+            f"✅ Таймфрейм: *{user['tf']}*",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
 
     elif query.data == "back":
         keyboard = [
@@ -292,18 +303,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ─── Авто-рассылка ─────────────────────────────────────────────────────────
 async def auto_send(context: ContextTypes.DEFAULT_TYPE):
-    results = await scan_all("5m")
-    if not results:
-        return
-    text = "🔔 *Авто-сигналы*\n\n"
-    for s in results[:3]:
-        text += render(s) + "\n\n" + "─" * 25 + "\n\n"
     for chat_id, user in subscribers.items():
-        if user.get("auto"):
-            try:
-                await context.bot.send_message(chat_id, text, parse_mode="Markdown")
-            except Exception as e:
-                log.error("Ошибка отправки в %s: %s", chat_id, e)
+        if not user.get("auto"):
+            continue
+        results = await scan_all(user.get("tf", "5m"))
+        if not results:
+            continue
+        text = f"🔔 *Авто-сигналы* [{user.get('tf', '5m')}]\n\n"
+        for s in results[:3]:
+            text += render(s) + "\n\n" + "─" * 25 + "\n\n"
+        try:
+            await context.bot.send_message(chat_id, text, parse_mode="Markdown")
+        except Exception as e:
+            log.error("Ошибка отправки в %s: %s", chat_id, e)
 
 # ─── Запуск ────────────────────────────────────────────────────────────────
 def main():
