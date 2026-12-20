@@ -65,6 +65,28 @@ def fetch_candles(symbol, timeframe, limit=250):
     tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
     yf_tf = tf_map.get(timeframe, "1h")
     
+    period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
+    period = period_map.get(timeframe, "60d")
+    
+    data = yf.download(symbol, period=period, interval=yf_tf, progress=False)
+    if data.empty:
+        raise ValueError(f"Нет данных для {symbol}")
+    
+    # Сплющиваем MultiIndex колонки в обычные
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+    
+    df = pd.DataFrame({
+        "time": data.index,
+        "open": data["Open"].values.flatten(),
+        "high": data["High"].values.flatten(),
+        "low": data["Low"].values.flatten(),
+        "close": data["Close"].values.flatten(),
+        "volume": data["Volume"].values.flatten(),
+    })
+    df["time"] = pd.to_datetime(df["time"])
+    return df.tail(limit)
+    
     # Yahoo Finance требует period для 1m (7d max), для остальных больше
     period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
     period = period_map.get(timeframe, "60d")
