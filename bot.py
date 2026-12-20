@@ -140,7 +140,11 @@ def generate_signal(df, symbol, timeframe):
     if "CALL" in side: entry, stop, target = price, price - 1.5*atr, price + 2.0*atr
     elif "PUT" in side: entry, stop, target = price, price + 1.5*atr, price - 2.0*atr
     else: entry = stop = target = price
-    ct = df["time"].iloc[-2].tz_localize("UTC").tz_convert(MSK)
+    ts = df["time"].iloc[-2]
+if ts.tzinfo is None:
+    ct = ts.tz_localize("UTC").tz_convert(MSK)
+else:
+    ct = ts.tz_convert(MSK)
     return {"symbol": symbol, "timeframe": timeframe, "side": side, "price": price,
             "entry": entry, "stop": stop, "target": target, "rsi": rsi, "score": sc,
             "confidence": conf, "time": ct}
