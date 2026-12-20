@@ -1,12 +1,14 @@
 """
-Telegram signal bot (Pocket Option). Данные: Bybit (крипто).
-Сигналы образовательные, не фин. рекомендация.
+Telegram signal bot for Pocket Option (Forex pairs via Yahoo Finance).
+Signals are educational alerts, not financial advice.
 """
 import os, json, asyncio, logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List
 
-import ccxt, pandas as pd, ta
+import pandas as pd
+import ta
+import yfinance as yf
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
@@ -20,17 +22,16 @@ if not TOKEN:
     raise RuntimeError("Токен не найден в переменных окружения")
 
 MSK = timezone(timedelta(hours=3))
-# Пары (Bybit) + понятные названия для Pocket Option
-SYMBOLS = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT",
-           "XRP/USDT", "ADA/USDT", "DOGE/USDT", "LTC/USDT"]
-PO_NAME = {"BTC/USDT": "Bitcoin", "ETH/USDT": "Ethereum", "BNB/USDT": "BNB",
-           "SOL/USDT": "Solana", "XRP/USDT": "XRP", "ADA/USDT": "Cardano",
-           "DOGE/USDT": "Dogecoin", "LTC/USDT": "Litecoin"}
-TIMEFRAMES = ["1m", "5m", "15m", "1h"]
-SCAN_INTERVAL = 60          # автоскан каждую минуту
-CONFIDENCE_THRESHOLD = 60   # 60 = сигналы чаще. Хочешь строго >75% — поставь 75 (будет редко)
 
-exchange = ccxt.bybit({"enableRateLimit": True, "timeout": 15000})
+# Форекс-пары для Yahoo Finance (точно есть в Pocket Option)
+SYMBOLS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X", "USDCHF=X", "EURGBP=X"]
+PO_NAME = {"EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY",
+           "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "NZDUSD=X": "NZD/USD",
+           "USDCHF=X": "USD/CHF", "EURGBP=X": "EUR/GBP"}
+
+TIMEFRAMES = ["1m", "5m", "15m", "1h"]
+SCAN_INTERVAL = 60
+CONFIDENCE_THRESHOLD = 60
 
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 DB_FILE = os.path.join(DATA_DIR, "subscribers.json")
@@ -60,10 +61,28 @@ def save_db():
         log.error("Ошибка сохранения БД: %s", e)
 
 def fetch_candles(symbol, timeframe, limit=250):
-    rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
-    df["time"] = pd.to_datetime(df["time"], unit="ms")
-    return df
+    """Загрузка свечей с Yahoo Finance."""
+    tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
+    yf_tf = tf_map.get(timeframe, "1h")
+    
+    # Yahoo Finance требует period для 1m (7d max), для остальных больше
+    period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
+    period = period_map.get(timeframe, "60d")
+    
+    data = yf.download(symbol, period=period, interval=yf_tf, progress=False)
+    if data.empty:
+        raise ValueError(f"Нет данных для {symbol}")
+    
+    df = pd.DataFrame({
+        "time": data.index,
+        "open": data["Open"].values,
+        "high": data["High"].values,
+        "low": data["Low"].values,
+        "close": data["Close"].values,
+        "volume": data["Volume"].values,
+    })
+    df["time"] = pd.to_datetime(df["time"])
+    return df.tail(limit)
 
 def compute_indicators(df):
     c, h, l = df["close"], df["high"], df["low"]
@@ -99,18 +118,17 @@ def generate_signal(df, symbol, timeframe):
     if "CALL" in side: entry, stop, target = price, price - 1.5*atr, price + 2.0*atr
     elif "PUT" in side: entry, stop, target = price, price + 1.5*atr, price - 2.0*atr
     else: entry = stop = target = price
-    # правильная конвертация времени (без ошибки Timestamp)
     ct = df["time"].iloc[-2].tz_localize("UTC").tz_convert(MSK)
     return {"symbol": symbol, "timeframe": timeframe, "side": side, "price": price,
             "entry": entry, "stop": stop, "target": target, "rsi": rsi, "score": sc,
             "confidence": conf, "time": ct}
 
-def fmt(x): return f"{x:,.6f}".rstrip("0").rstrip(".")
+def fmt(x): return f"{x:,.5f}".rstrip("0").rstrip(".")
 
 def render(s):
     name = PO_NAME.get(s["symbol"], s["symbol"])
     return (f"📊 *{s['side']}* — {name} [{s['timeframe']}]\n"
-            f"⏰ Свеча закрылась: {(s['time'] + timedelta(minutes=int(s['timeframe'].replace('m','')))).strftime('%d.%m %H:%M')} МСК → вход сейчас\n\n"
+            f"⏰ {s['time'].strftime('%d.%m %H:%M')} МСК\n\n"
             f"💰 Вход: {fmt(s['entry'])}\n🛑 Stop: {fmt(s['stop'])}\n✅ Цель: {fmt(s['target'])}\n\n"
             f"📈 RSI: {s['rsi']:.1f} | Score: {s['score']}/6 | Уверенность: {s['confidence']}%\n\n"
             f"⚠️ _Не фин. рекомендация._")
@@ -142,8 +160,9 @@ async def cmd_start(update, context):
         save_db()
     u = subscribers[cid]
     await update.message.reply_text(
-        f"👋 *Бот сигналов (Pocket Option)*\n\n"
+        f"👋 *Бот сигналов для Pocket Option (Forex)*\n\n"
         f"ТФ: *{u['tf']}* | Авто-рассылка: *{'ВКЛ ✅' if u['auto'] else 'ВЫКЛ ⏸'}*\n"
+        f"Пары: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, NZD/USD, USD/CHF, EUR/GBP\n"
         f"Сканирую каждую минуту, шлю только новые сигналы.\n\n"
         f"⚠️ Не фин. рекомендация.",
         parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb(u)))
@@ -215,7 +234,7 @@ async def auto_send(context):
 def main():
     load_db()
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(CallbackQueryHandler(cb))          # ПЕРВЫМ — кнопки работают
+    app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("signal", cmd_signal))
     app.add_handler(CommandHandler("status", cmd_status))
