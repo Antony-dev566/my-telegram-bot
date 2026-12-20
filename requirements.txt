@@ -1,4 +1,5 @@
 python-telegram-bot[job-queue]>=20.0
+ccxt>=4.0
 pandas>=2.0
 ta>=0.11.0
 yfinance>=0.2.30
