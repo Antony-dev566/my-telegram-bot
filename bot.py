@@ -1,14 +1,12 @@
 """
-Telegram signal bot for Pocket Option (Forex pairs via Yahoo Finance).
-Signals are educational alerts, not financial advice.
+Telegram signal bot (Pocket Option). Гибрид: Forex (Yahoo) + Crypto (Bybit).
+Сигналы образовательные, не фин. рекомендация.
 """
 import os, json, asyncio, logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List
 
-import pandas as pd
-import ta
-import yfinance as yf
+import ccxt, pandas as pd, ta, yfinance as yf
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
@@ -23,15 +21,21 @@ if not TOKEN:
 
 MSK = timezone(timedelta(hours=3))
 
-# Форекс-пары для Yahoo Finance (точно есть в Pocket Option)
-SYMBOLS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X", "USDCHF=X", "EURGBP=X"]
+FOREX = ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X", "USDCHF=X", "EURGBP=X"]
+CRYPTO = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT", "ADA/USDT", "DOGE/USDT", "LTC/USDT"]
+SYMBOLS = FOREX + CRYPTO
 PO_NAME = {"EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY",
            "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "NZDUSD=X": "NZD/USD",
-           "USDCHF=X": "USD/CHF", "EURGBP=X": "EUR/GBP"}
+           "USDCHF=X": "USD/CHF", "EURGBP=X": "EUR/GBP",
+           "BTC/USDT": "Bitcoin", "ETH/USDT": "Ethereum", "BNB/USDT": "BNB",
+           "SOL/USDT": "Solana", "XRP/USDT": "XRP", "ADA/USDT": "Cardano",
+           "DOGE/USDT": "Dogecoin", "LTC/USDT": "Litecoin"}
 
 TIMEFRAMES = ["1m", "5m", "15m", "1h"]
 SCAN_INTERVAL = 60
 CONFIDENCE_THRESHOLD = 60
+
+exchange = ccxt.bybit({"enableRateLimit": True, "timeout": 15000})
 
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 DB_FILE = os.path.join(DATA_DIR, "subscribers.json")
@@ -61,50 +65,30 @@ def save_db():
         log.error("Ошибка сохранения БД: %s", e)
 
 def fetch_candles(symbol, timeframe, limit=250):
-    """Загрузка свечей с Yahoo Finance."""
-    tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
-    yf_tf = tf_map.get(timeframe, "1h")
-    
-    period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
-    period = period_map.get(timeframe, "60d")
-    
-    data = yf.download(symbol, period=period, interval=yf_tf, progress=False)
-    if data.empty:
-        raise ValueError(f"Нет данных для {symbol}")
-    
-    # Сплющиваем MultiIndex колонки в обычные
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = data.columns.get_level_values(0)
-    
-    df = pd.DataFrame({
-        "time": data.index,
-        "open": data["Open"].values.flatten(),
-        "high": data["High"].values.flatten(),
-        "low": data["Low"].values.flatten(),
-        "close": data["Close"].values.flatten(),
-        "volume": data["Volume"].values.flatten(),
-    })
-    df["time"] = pd.to_datetime(df["time"])
-    return df.tail(limit)
-    
-    # Yahoo Finance требует period для 1m (7d max), для остальных больше
-    period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
-    period = period_map.get(timeframe, "60d")
-    
-    data = yf.download(symbol, period=period, interval=yf_tf, progress=False)
-    if data.empty:
-        raise ValueError(f"Нет данных для {symbol}")
-    
-    df = pd.DataFrame({
-        "time": data.index,
-        "open": data["Open"].values,
-        "high": data["High"].values,
-        "low": data["Low"].values,
-        "close": data["Close"].values,
-        "volume": data["Volume"].values,
-    })
-    df["time"] = pd.to_datetime(df["time"])
-    return df.tail(limit)
+    if "=" in symbol:
+        tf_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h"}
+        period_map = {"1m": "7d", "5m": "60d", "15m": "60d", "1h": "730d"}
+        data = yf.download(symbol, period=period_map.get(timeframe, "60d"),
+                           interval=tf_map.get(timeframe, "1h"), progress=False)
+        if data.empty:
+            raise ValueError(f"Нет данных Yahoo для {symbol}")
+        if isinstance(data.columns, pd.MultiIndex):
+            data.columns = data.columns.get_level_values(0)
+        df = pd.DataFrame({
+            "time": data.index,
+            "open": data["Open"].values.flatten(),
+            "high": data["High"].values.flatten(),
+            "low": data["Low"].values.flatten(),
+            "close": data["Close"].values.flatten(),
+            "volume": data["Volume"].values.flatten(),
+        })
+        df["time"] = pd.to_datetime(df["time"])
+        return df.tail(limit)
+    else:
+        rows = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+        df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
+        df["time"] = pd.to_datetime(df["time"], unit="ms")
+        return df
 
 def compute_indicators(df):
     c, h, l = df["close"], df["high"], df["low"]
@@ -126,30 +110,41 @@ def generate_signal(df, symbol, timeframe):
     sc += 1 if price > float(last["ema20"]) else -1
     sc += 1 if float(last["ema20"]) > float(last["ema50"]) else -1
     sc += 1 if float(last["ema50"]) > float(last["ema200"]) else -1
-    if float(last["macd_hist"]) > 0 and float(last["macd_hist"]) > float(prev["macd_hist"]): sc += 1
-    elif float(last["macd_hist"]) < 0 and float(last["macd_hist"]) < float(prev["macd_hist"]): sc -= 1
-    if rsi < 30: sc += 1
-    elif rsi > 70: sc -= 1
-    elif rsi > 50: sc += 0.5
-    else: sc -= 0.5
+    if float(last["macd_hist"]) > 0 and float(last["macd_hist"]) > float(prev["macd_hist"]):
+        sc += 1
+    elif float(last["macd_hist"]) < 0 and float(last["macd_hist"]) < float(prev["macd_hist"]):
+        sc -= 1
+    if rsi < 30:
+        sc += 1
+    elif rsi > 70:
+        sc -= 1
+    elif rsi > 50:
+        sc += 0.5
+    else:
+        sc -= 0.5
     sk, sd = float(last["stoch_k"]), float(last["stoch_d"])
-    if sk < 20 and sk > sd: sc += 1
-    elif sk > 80 and sk < sd: sc -= 1
+    if sk < 20 and sk > sd:
+        sc += 1
+    elif sk > 80 and sk < sd:
+        sc -= 1
     side = "CALL 🟢" if sc >= 3 else ("PUT 🔴" if sc <= -3 else "HOLD ⚪")
     conf = min(100, int(abs(sc) / 6 * 100))
-    if "CALL" in side: entry, stop, target = price, price - 1.5*atr, price + 2.0*atr
-    elif "PUT" in side: entry, stop, target = price, price + 1.5*atr, price - 2.0*atr
-    else: entry = stop = target = price
+    if "CALL" in side:
+        entry, stop, target = price, price - 1.5*atr, price + 2.0*atr
+    elif "PUT" in side:
+        entry, stop, target = price, price + 1.5*atr, price - 2.0*atr
+    else:
+        entry = stop = target = price
     ts = df["time"].iloc[-2]
-if ts.tzinfo is None:
-    ct = ts.tz_localize("UTC").tz_convert(MSK)
-else:
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
     ct = ts.tz_convert(MSK)
     return {"symbol": symbol, "timeframe": timeframe, "side": side, "price": price,
             "entry": entry, "stop": stop, "target": target, "rsi": rsi, "score": sc,
             "confidence": conf, "time": ct}
 
-def fmt(x): return f"{x:,.5f}".rstrip("0").rstrip(".")
+def fmt(x):
+    return f"{x:,.5f}".rstrip("0").rstrip(".")
 
 def render(s):
     name = PO_NAME.get(s["symbol"], s["symbol"])
@@ -186,9 +181,9 @@ async def cmd_start(update, context):
         save_db()
     u = subscribers[cid]
     await update.message.reply_text(
-        f"👋 *Бот сигналов для Pocket Option (Forex)*\n\n"
+        f"👋 *Бот сигналов (Pocket Option)*\n\n"
         f"ТФ: *{u['tf']}* | Авто-рассылка: *{'ВКЛ ✅' if u['auto'] else 'ВЫКЛ ⏸'}*\n"
-        f"Пары: EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, NZD/USD, USD/CHF, EUR/GBP\n"
+        f"Пары: Форекс (EUR/USD, GBP/USD...) + Крипто (Bitcoin, Ethereum...)\n"
         f"Сканирую каждую минуту, шлю только новые сигналы.\n\n"
         f"⚠️ Не фин. рекомендация.",
         parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb(u)))
@@ -199,7 +194,8 @@ async def cmd_signal(update, context):
     msg = await update.message.reply_text("⏳ Сканирую...")
     res = await scan_all(tf)
     if not res:
-        await msg.edit_text(f"😴 Сильных сигналов на *{tf}* сейчас нет.", parse_mode="Markdown"); return
+        await msg.edit_text(f"😴 Сильных сигналов на *{tf}* сейчас нет.", parse_mode="Markdown")
+        return
     text = f"🔔 *Топ-{min(5,len(res))}* [{tf}]\n\n" + "".join(render(s)+"\n\n"+"─"*25+"\n\n" for s in res[:5])
     await msg.edit_text(text, parse_mode="Markdown")
 
@@ -208,7 +204,8 @@ async def cmd_status(update, context):
     await update.message.reply_text(f"Подписан: {'ДА ✅' if u else 'НЕТ ❌'} | {u} | всего: {len(subscribers)}")
 
 async def cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     cid = q.message.chat_id
     u = subscribers.setdefault(cid, {"tf": "5m", "auto": True})
     if q.data == "signal_now":
@@ -216,11 +213,13 @@ async def cb(update, context):
         res = await scan_all(u["tf"])
         if not res:
             await q.edit_message_text(f"😴 Нет сигналов на {u['tf']}.",
-                                      reply_markup=InlineKeyboardMarkup(kb(u))); return
+                                      reply_markup=InlineKeyboardMarkup(kb(u)))
+            return
         text = "".join(render(s)+"\n\n"+"─"*25+"\n\n" for s in res[:5])
         await q.edit_message_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb(u)))
     elif q.data == "toggle_auto":
-        u["auto"] = not u.get("auto", True); save_db()
+        u["auto"] = not u.get("auto", True)
+        save_db()
         await q.edit_message_text(f"Авто: {'ВКЛ ✅' if u['auto'] else 'ВЫКЛ ⏸'}",
                                   reply_markup=InlineKeyboardMarkup(kb(u)))
     elif q.data == "tf_menu":
@@ -228,7 +227,8 @@ async def cb(update, context):
         k.append([InlineKeyboardButton("◀️ Назад", callback_data="back")])
         await q.edit_message_text("Выбери ТФ:", reply_markup=InlineKeyboardMarkup(k))
     elif q.data.startswith("tf_"):
-        u["tf"] = q.data[3:]; save_db()
+        u["tf"] = q.data[3:]
+        save_db()
         await q.edit_message_text(f"✅ ТФ: *{u['tf']}*", parse_mode="Markdown",
                                   reply_markup=InlineKeyboardMarkup(kb(u)))
     elif q.data == "back":
@@ -237,9 +237,11 @@ async def cb(update, context):
 async def auto_send(context):
     log.info("=== Автоскан, подписчиков: %s ===", len(subscribers))
     if not subscribers:
-        log.warning("Нет подписчиков — нажми /start"); return
+        log.warning("Нет подписчиков — нажми /start")
+        return
     for cid, u in list(subscribers.items()):
-        if not u.get("auto", True): continue
+        if not u.get("auto", True):
+            continue
         tf = u.get("tf", "5m")
         res = await scan_all(tf)
         new = []
@@ -247,12 +249,15 @@ async def auto_send(context):
             key = f"{s['symbol']}|{s['timeframe']}"
             iso = s["time"].isoformat()
             if last_signal.get(key) != iso:
-                new.append(s); last_signal[key] = iso
+                new.append(s)
+                last_signal[key] = iso
         if not new:
-            log.info("Подписчик %s: дубликаты/нет", cid); continue
+            log.info("Подписчик %s: дубликаты/нет", cid)
+            continue
         text = f"🔔 *НОВЫЙ СИГНАЛ* [{tf}]\n\n" + "".join(render(s)+"\n\n"+"─"*25+"\n\n" for s in new[:3])
         try:
-            await context.bot.send_message(cid, text, parse_mode="Markdown"); save_db()
+            await context.bot.send_message(cid, text, parse_mode="Markdown")
+            save_db()
             log.info("Отправлено %s в %s", len(new), cid)
         except Exception as e:
             log.error("Ошибка %s: %s", cid, e)
@@ -272,4 +277,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
